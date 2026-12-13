@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <tice.h>
+#include <sys/timers.h>
 #include <tex/tex.h>
 
 #define COL_BG 255
@@ -26,6 +27,88 @@ typedef struct
 	uint16_t note_index;
 	uint16_t chunk_index;
 } ChunkMenuItem;
+
+
+/* Navigation is polled every 20 ms while idle. Redraw only on changes.
+ * Repeats start after roughly 260 ms, then speed up while held.
+ * Rendering time is additional on physical hardware. */
+#define NAV_POLL_MS 20
+#define NAV_FIRST_REPEAT 13
+#define NAV_FAST_AFTER 35
+
+typedef enum {
+    NAV_NONE, NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT,
+    NAV_TOP, NAV_BOTTOM
+} NavAction;
+
+typedef struct {
+    NavAction previous;
+    unsigned ticks;
+} NavRepeat;
+
+static NavAction read_navigation(void)
+{
+    const bool second = (kb_Data[1] & kb_2nd) != 0;
+    const unsigned keys = kb_Data[7];
+    if (keys & kb_Up)
+        return second ? NAV_TOP : NAV_UP;
+    if (keys & kb_Down)
+        return second ? NAV_BOTTOM : NAV_DOWN;
+    if (keys & kb_Left)
+        return NAV_LEFT;
+    if (keys & kb_Right)
+        return NAV_RIGHT;
+    return NAV_NONE;
+}
+
+static bool nav_fire(NavRepeat* repeat, NavAction action)
+{
+    if (action == NAV_NONE)
+    {
+        repeat->previous = NAV_NONE;
+        repeat->ticks = 0;
+        return false;
+    }
+    if (action != repeat->previous)
+    {
+        repeat->previous = action;
+        repeat->ticks = 0;
+        return true;
+    }
+    if (repeat->ticks < 60000u)
+        ++repeat->ticks;
+    else
+        repeat->ticks = NAV_FAST_AFTER + 1;
+    if (action == NAV_TOP || action == NAV_BOTTOM)
+        return false;
+    if (repeat->ticks < NAV_FIRST_REPEAT)
+        return false;
+    const unsigned interval = repeat->ticks >= NAV_FAST_AFTER ? 2 : 4;
+    return ((repeat->ticks - NAV_FIRST_REPEAT) % interval) == 0;
+}
+
+static int clamp_position(int value, int maximum)
+{
+    if (value < 0)
+        return 0;
+    return value > maximum ? maximum : value;
+}
+
+static int move_position(int position, int maximum, int step, int page,
+                         NavAction action)
+{
+    /* Avoid signed overflow near the maximum. */
+    switch (action)
+    {
+        case NAV_UP:    return position < step ? 0 : position - step;
+        case NAV_DOWN:  return maximum - position < step ? maximum : position + step;
+        case NAV_LEFT:  return position < page ? 0 : position - page;
+        case NAV_RIGHT: return maximum - position < page ? maximum : position + page;
+        case NAV_TOP:   return 0;
+        case NAV_BOTTOM:return maximum;
+        default:        return clamp_position(position, maximum);
+    }
+}
 
 static void setup_menu_palette(void)
 {
@@ -133,7 +216,7 @@ static void draw_chunk_menu(const NtxIndex* idx, const ChunkMenuItem* items, uin
 	gfx_FillRectangle_NoClip(0, 0, GFX_LCD_WIDTH, 20);
 	gfx_SetTextFGColor(255);
 	gfx_SetTextXY(6, 6);
-	gfx_PrintString("notes_viewer");
+	gfx_PrintString("NOTES FAST");
 
 	char hdr[48];
 	snprintf(hdr, sizeof(hdr), "chunks:%u", (unsigned)count);
@@ -145,7 +228,7 @@ static void draw_chunk_menu(const NtxIndex* idx, const ChunkMenuItem* items, uin
 	gfx_FillRectangle_NoClip(0, GFX_LCD_HEIGHT - 12, GFX_LCD_WIDTH, 12);
 	gfx_SetTextFGColor(COL_FG);
 	gfx_SetTextXY(6, GFX_LCD_HEIGHT - 10);
-	gfx_PrintString("UP/DOWN:Move ENTER:Open CLEAR:Exit");
+	gfx_PrintString("Arrows:Move/Page  ENTER:Open  CLEAR:Exit");
 
 	if (!items || count == 0)
 	{
@@ -226,8 +309,9 @@ static void wait_for_nav_key_release(void)
 		const bool held_clear = (kb_Data[6] & kb_Clear) != 0;
 		const bool held_enter = (kb_Data[6] & kb_Enter) != 0;
 		const bool held_2nd = (kb_Data[1] & kb_2nd) != 0;
-		if (!held_clear && !held_enter && !held_2nd)
+		if (!held_clear && !held_enter && !held_2nd && read_navigation() == NAV_NONE)
 			break;
+		delay(NAV_POLL_MS);
 	}
 }
 
@@ -288,52 +372,43 @@ static void view_chunk_tex(const NtxNoteEntry* note, uint16_t chunk_index, TeX_R
 	int total_h = layout ? tex_get_total_height(layout) : 0;
 	int max_scroll = (total_h > viewport_h) ? (total_h - viewport_h) : 0;
 
-	bool prev_up = false;
-	bool prev_down = false;
-	bool prev_clear = false;
-	bool prev_2nd = false;
+    NavRepeat repeat = { NAV_NONE, 0 };
+    bool dirty = true;
+    wait_for_nav_key_release();
 
-	while (true)
-	{
-		kb_Scan();
-		bool now_up = (kb_Data[7] & kb_Up) != 0;
-		bool now_down = (kb_Data[7] & kb_Down) != 0;
-		bool now_clear = (kb_Data[6] & kb_Clear) != 0;
-		bool now_2nd = (kb_Data[1] & kb_2nd) != 0;
+    while (true)
+    {
+        kb_Scan();
+        if (kb_Data[6] & kb_Clear)
+            break;
 
-		bool up_press = now_up && !prev_up;
-		bool down_press = now_down && !prev_down;
-		bool clear_press = now_clear && !prev_clear;
-		bool second_press = now_2nd && !prev_2nd;
-
-		prev_up = now_up;
-		prev_down = now_down;
-		prev_clear = now_clear;
-		prev_2nd = now_2nd;
-
-		if (up_press && scroll_y > 0)
-		{
-			scroll_y -= 10;
-			if (scroll_y < 0)
-				scroll_y = 0;
-		}
-		if (down_press && scroll_y < max_scroll)
-		{
-			scroll_y += 10;
-			if (scroll_y > max_scroll)
-				scroll_y = max_scroll;
-		}
-		if (clear_press || second_press)
-			break;
+        const NavAction action = read_navigation();
+        if (nav_fire(&repeat, action))
+        {
+            const int step = repeat.ticks >= NAV_FAST_AFTER ? 72 : 40;
+            const int next = move_position(scroll_y, max_scroll, step,
+                                           viewport_h - 24, action);
+            if (next != scroll_y)
+            {
+                scroll_y = next;
+                dirty = true;
+            }
+        }
+        if (!dirty)
+        {
+            delay(NAV_POLL_MS);
+            continue;
+        }
+        dirty = false;
 
 		gfx_FillScreen(COL_BG);
 		gfx_SetTextFGColor(COL_FG);
 		gfx_SetTextXY(2, 1);
-		gfx_PrintString(note->title ? note->title : "(untitled)");
+		print_limited(note->title ? note->title : "(untitled)", 20);
 
 		char hdr[64];
-		snprintf(hdr, sizeof(hdr), "chunk %u/%u k=%u", (unsigned)(chunk_index + 1), (unsigned)note->total_chunks,
-		         (unsigned)split_kind);
+		snprintf(hdr, sizeof(hdr), "%u/%u  %u%%", (unsigned)(chunk_index + 1), (unsigned)note->total_chunks,
+                 (unsigned)(max_scroll ? ((uint32_t)scroll_y * 100u) / (uint32_t)max_scroll : 100u));
 		gfx_SetTextXY(180, 1);
 		gfx_PrintString(hdr);
 
@@ -350,8 +425,9 @@ static void view_chunk_tex(const NtxNoteEntry* note, uint16_t chunk_index, TeX_R
 		}
 
 		gfx_SetTextXY(2, GFX_LCD_HEIGHT - 9);
-		gfx_PrintString("CLEAR/2ND:Back");
+		gfx_PrintString("Arrows:Scroll/Page  2ND+UD:Ends  CLEAR");
 		gfx_SwapDraw();
+        delay(NAV_POLL_MS);
 	}
 
 	if (layout)
@@ -425,51 +501,46 @@ int main(void)
 		return 1;
 	}
 
-	int sel = 0;
-	bool prev_up = false;
-	bool prev_down = false;
-	bool prev_enter = false;
-	bool prev_clear = false;
+    int sel = 0;
+    const int maximum = item_count ? (int)item_count - 1 : 0;
+    NavRepeat repeat = { NAV_NONE, 0 };
+    bool dirty = true;
 
-	while (true)
-	{
-		draw_chunk_menu(&idx, items, item_count, sel);
-		kb_Scan();
+    while (true)
+    {
+        if (dirty)
+        {
+            draw_chunk_menu(&idx, items, item_count, sel);
+            dirty = false;
+        }
+        kb_Scan();
+        if (kb_Data[6] & kb_Clear)
+            break;
 
-		bool now_up = (kb_Data[7] & kb_Up) != 0;
-		bool now_down = (kb_Data[7] & kb_Down) != 0;
-		bool now_enter = (kb_Data[6] & kb_Enter) != 0;
-		bool now_clear = (kb_Data[6] & kb_Clear) != 0;
-
-		bool up_press = now_up && !prev_up;
-		bool down_press = now_down && !prev_down;
-		bool enter_press = now_enter && !prev_enter;
-		bool clear_press = now_clear && !prev_clear;
-
-		prev_up = now_up;
-		prev_down = now_down;
-		prev_enter = now_enter;
-		prev_clear = now_clear;
-
-		if (clear_press)
-			break;
-		if (up_press && sel > 0)
-			sel--;
-		if (down_press && sel < (int)item_count - 1)
-			sel++;
-		if (enter_press && item_count > 0)
-		{
-			const ChunkMenuItem* mi = &items[sel];
-			const NtxNoteEntry* note = &idx.entries[mi->note_index];
-			view_chunk_tex(note, mi->chunk_index, renderer, &cfg);
-			wait_for_nav_key_release();
-
-			prev_up = false;
-			prev_down = false;
-			prev_enter = false;
-			prev_clear = false;
-		}
-	}
+        const NavAction action = read_navigation();
+        if (nav_fire(&repeat, action))
+        {
+            const int next = move_position(sel, maximum,
+                                           repeat.ticks >= NAV_FAST_AFTER ? 3 : 1,
+                                           10, action);
+            if (next != sel)
+            {
+                sel = next;
+                dirty = true;
+            }
+        }
+        if ((kb_Data[6] & kb_Enter) && item_count > 0)
+        {
+            const ChunkMenuItem* mi = &items[sel];
+            const NtxNoteEntry* note = &idx.entries[mi->note_index];
+            view_chunk_tex(note, mi->chunk_index, renderer, &cfg);
+            wait_for_nav_key_release();
+            repeat.previous = NAV_NONE;
+            repeat.ticks = 0;
+            dirty = true;
+        }
+        delay(NAV_POLL_MS);
+    }
 
 	free(items);
 	ntx_free_index(&idx);
