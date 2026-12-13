@@ -1,3 +1,4 @@
+/* IE2008 NOTES FAST V2 - COMPLETE REPLACEMENT FOR viewer/src/main.c */
 #include "ntx_pack.h"
 
 #include <graphx.h>
@@ -29,67 +30,67 @@ typedef struct
 } ChunkMenuItem;
 
 
-/* Navigation is polled every 20 ms while idle. Redraw only on changes.
- * Repeats start after roughly 260 ms, then speed up while held.
- * Rendering time is additional on physical hardware. */
+/* FAST V2: navigation is shared by the reader and the menu. */
 #define NAV_POLL_MS 20
-#define NAV_FIRST_REPEAT 13
-#define NAV_FAST_AFTER 35
-
-typedef enum {
-    NAV_NONE, NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT,
-    NAV_TOP, NAV_BOTTOM
-} NavAction;
+#define NAV_FIRST_REPEAT 13u
+#define NAV_FAST_AFTER 35u
 
 typedef struct {
-    NavAction previous;
+    unsigned previous;
     unsigned ticks;
 } NavRepeat;
 
-static NavAction read_navigation(void)
+/* Return the new, bounded scroll position (or menu selection).
+ * Poll after kb_Scan(). Each fresh press is handled immediately.
+ * Holding a key repeats; 2nd+Up/Down goes directly to either end. */
+static int nav_update(NavRepeat* repeat, int position, int maximum,
+                      int normal_step, int fast_step, int page)
 {
+    const unsigned keys = (unsigned)kb_Data[7];
     const bool second = (kb_Data[1] & kb_2nd) != 0;
-    const unsigned keys = kb_Data[7];
+    unsigned action = 0;
     if (keys & kb_Up)
-        return second ? NAV_TOP : NAV_UP;
-    if (keys & kb_Down)
-        return second ? NAV_BOTTOM : NAV_DOWN;
-    if (keys & kb_Left)
-        return NAV_LEFT;
-    if (keys & kb_Right)
-        return NAV_RIGHT;
-    return NAV_NONE;
-}
+        action = second ? 5u : 1u;
+    else if (keys & kb_Down)
+        action = second ? 6u : 2u;
+    else if (keys & kb_Left)
+        action = 3u;
+    else if (keys & kb_Right)
+        action = 4u;
 
-static bool nav_fire(NavRepeat* repeat, NavAction action)
-{
-    if (action == NAV_NONE)
+    if (action == 0u)
     {
-        repeat->previous = NAV_NONE;
-        repeat->ticks = 0;
-        return false;
+        repeat->previous = 0u;
+        repeat->ticks = 0u;
+        return position;
     }
     if (action != repeat->previous)
     {
         repeat->previous = action;
-        repeat->ticks = 0;
-        return true;
+        repeat->ticks = 0u;
     }
-    if (repeat->ticks < 60000u)
-        ++repeat->ticks;
     else
-        repeat->ticks = NAV_FAST_AFTER + 1;
-    if (action == NAV_TOP || action == NAV_BOTTOM)
-        return false;
-    if (repeat->ticks < NAV_FIRST_REPEAT)
-        return false;
-    const unsigned interval = repeat->ticks >= NAV_FAST_AFTER ? 2 : 4;
-    return ((repeat->ticks - NAV_FIRST_REPEAT) % interval) == 0;
-}
-
-static int clamp_position(int value, int maximum)
-{
-    if (value < 0)
-        return 0;
-    return value > maximum ? maximum : value;
+    {
+        /* Stay in fast-repeat mode even when held for a long time. */
+        if (repeat->ticks >= 60000u)
+            repeat->ticks = NAV_FAST_AFTER;
+        else
+            ++repeat->ticks;
+        if (action >= 5u || repeat->ticks < NAV_FIRST_REPEAT)
+            return position;
+        const unsigned interval = repeat->ticks >= NAV_FAST_AFTER ? 2u : 4u;
+        if ((repeat->ticks - NAV_FIRST_REPEAT) % interval != 0u)
+            return position;
+    }
+    const int step = repeat->ticks >= NAV_FAST_AFTER ? fast_step : normal_step;
+    switch (action)
+    {
+        case 1u: return position < step ? 0 : position - step;
+        case 2u: return maximum - position < step ? maximum : position + step;
+        case 3u: return position < page ? 0 : position - page;
+        case 4u: return maximum - position < page ? maximum : position + page;
+        case 5u: return 0;
+        case 6u: return maximum;
+        default: return position;
+    }
 }
