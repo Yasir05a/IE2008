@@ -1,4 +1,4 @@
-/* IE2008 NOTES FAST V2 - COMPLETE REPLACEMENT FOR viewer/src/main.c */
+/* NOTES FAST V3 - replace viewer/src/main.c in full. */
 #include "ntx_pack.h"
 
 #include <graphx.h>
@@ -29,68 +29,68 @@ typedef struct
 	uint16_t chunk_index;
 } ChunkMenuItem;
 
-
-/* FAST V2: navigation is shared by the reader and the menu. */
-#define NAV_POLL_MS 20
-#define NAV_FIRST_REPEAT 13u
-#define NAV_FAST_AFTER 35u
-
-typedef struct {
-    unsigned previous;
-    unsigned ticks;
-} NavRepeat;
-
-/* Return the new, bounded scroll position (or menu selection).
- * Poll after kb_Scan(). Each fresh press is handled immediately.
- * Holding a key repeats; 2nd+Up/Down goes directly to either end. */
-static int nav_update(NavRepeat* repeat, int position, int maximum,
-                      int normal_step, int fast_step, int page)
+static void setup_menu_palette(void)
 {
-    const unsigned keys = (unsigned)kb_Data[7];
-    const bool second = (kb_Data[1] & kb_2nd) != 0;
-    unsigned action = 0;
-    if (keys & kb_Up)
-        action = second ? 5u : 1u;
-    else if (keys & kb_Down)
-        action = second ? 6u : 2u;
-    else if (keys & kb_Left)
-        action = 3u;
-    else if (keys & kb_Right)
-        action = 4u;
-
-    if (action == 0u)
-    {
-        repeat->previous = 0u;
-        repeat->ticks = 0u;
-        return position;
-    }
-    if (action != repeat->previous)
-    {
-        repeat->previous = action;
-        repeat->ticks = 0u;
-    }
-    else
-    {
-        /* Stay in fast-repeat mode even when held for a long time. */
-        if (repeat->ticks >= 60000u)
-            repeat->ticks = NAV_FAST_AFTER;
-        else
-            ++repeat->ticks;
-        if (action >= 5u || repeat->ticks < NAV_FIRST_REPEAT)
-            return position;
-        const unsigned interval = repeat->ticks >= NAV_FAST_AFTER ? 2u : 4u;
-        if ((repeat->ticks - NAV_FIRST_REPEAT) % interval != 0u)
-            return position;
-    }
-    const int step = repeat->ticks >= NAV_FAST_AFTER ? fast_step : normal_step;
-    switch (action)
-    {
-        case 1u: return position < step ? 0 : position - step;
-        case 2u: return maximum - position < step ? maximum : position + step;
-        case 3u: return position < page ? 0 : position - page;
-        case 4u: return maximum - position < page ? maximum : position + page;
-        case 5u: return 0;
-        case 6u: return maximum;
-        default: return position;
-    }
+	gfx_palette[UI_COL_BG] = gfx_RGBTo1555(240, 242, 246);
+	gfx_palette[UI_COL_PANEL] = gfx_RGBTo1555(224, 229, 236);
+	gfx_palette[UI_COL_HEADER] = gfx_RGBTo1555(40, 68, 96);
+	gfx_palette[UI_COL_SEL] = gfx_RGBTo1555(173, 196, 235);
+	gfx_palette[UI_COL_ACCENT] = gfx_RGBTo1555(245, 177, 66);
+	gfx_palette[UI_COL_BORDER] = gfx_RGBTo1555(130, 150, 170);
 }
+
+static void print_limited(const char* text, int max_chars)
+{
+	if (!text || max_chars <= 0)
+		return;
+	char buf[80];
+	int n = 0;
+	while (text[n] && n < max_chars && n < (int)(sizeof(buf) - 1))
+	{
+		buf[n] = text[n];
+		n++;
+	}
+	buf[n] = '\0';
+	if (text[n] && n >= 3 && n < (int)(sizeof(buf) - 1))
+	{
+		buf[n - 3] = '.';
+		buf[n - 2] = '.';
+		buf[n - 1] = '.';
+	}
+	gfx_PrintString(buf);
+}
+
+static bool require_fontpacks(TeX_Font* out_main, TeX_Font* out_script)
+{
+	const bool main_loaded = tex_font_open(out_main, "TeXFonts");
+	const bool script_loaded = tex_font_open(out_script, "TeXScrpt");
+	if (main_loaded && script_loaded)
+		return true;
+
+	gfx_FillScreen(COL_BG);
+	gfx_SetTextFGColor(COL_FG);
+	gfx_SetTextXY(4, 10);
+	gfx_PrintString("Missing or invalid fonts");
+	gfx_SetTextXY(4, 24);
+	if (!main_loaded)
+		gfx_PrintString("- TeXFonts.8xv");
+	gfx_SetTextXY(4, 34);
+	if (!script_loaded)
+		gfx_PrintString("- TeXScrpt.8xv");
+	gfx_SetTextXY(4, 54);
+	gfx_PrintString("Update NOTES_BUNDLE.8xg");
+	gfx_SetTextXY(4, 68);
+	gfx_PrintString("Press CLEAR");
+	gfx_SwapDraw();
+
+	while (true)
+	{
+		kb_Scan();
+		if (kb_Data[6] & kb_Clear)
+			break;
+	}
+	return false;
+}
+
+static bool build_chunk_menu(const NtxIndex* idx, ChunkMenuItem** out_items, uint16_t* out_count)
+{
