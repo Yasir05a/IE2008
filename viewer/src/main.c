@@ -94,3 +94,447 @@ static bool require_fontpacks(TeX_Font* out_main, TeX_Font* out_script)
 
 static bool build_chunk_menu(const NtxIndex* idx, ChunkMenuItem** out_items, uint16_t* out_count)
 {
+	if (!idx || !out_items || !out_count)
+		return false;
+	*out_items = NULL;
+	*out_count = 0;
+
+	uint32_t total = 0;
+	for (uint16_t i = 0; i < idx->count; ++i)
+		total += idx->entries[i].total_chunks;
+
+	if (total == 0 || total > 0xFFFFu)
+		return true;
+
+	ChunkMenuItem* items = (ChunkMenuItem*)calloc((size_t)total, sizeof(ChunkMenuItem));
+	if (!items)
+		return false;
+
+	uint32_t pos = 0;
+	for (uint16_t n = 0; n < idx->count; ++n)
+	{
+		const NtxNoteEntry* note = &idx->entries[n];
+		for (uint16_t c = 0; c < note->total_chunks; ++c)
+		{
+			items[pos].note_index = n;
+			items[pos].chunk_index = c;
+			pos++;
+		}
+	}
+
+	*out_items = items;
+	*out_count = (uint16_t)total;
+	return true;
+}
+
+static void draw_chunk_menu(const NtxIndex* idx, const ChunkMenuItem* items, uint16_t count, int sel)
+{
+	gfx_FillScreen(UI_COL_BG);
+
+	gfx_SetColor(UI_COL_HEADER);
+	gfx_FillRectangle_NoClip(0, 0, GFX_LCD_WIDTH, 20);
+	gfx_SetTextFGColor(255);
+	gfx_SetTextXY(6, 6);
+	gfx_PrintString("NOTES FAST V3");
+
+	char hdr[48];
+	snprintf(hdr, sizeof(hdr), "chunks:%u", (unsigned)count);
+	int hdr_w = (int)gfx_GetStringWidth(hdr);
+	gfx_SetTextXY(GFX_LCD_WIDTH - hdr_w - 6, 6);
+	gfx_PrintString(hdr);
+
+	gfx_SetColor(UI_COL_PANEL);
+	gfx_FillRectangle_NoClip(0, GFX_LCD_HEIGHT - 12, GFX_LCD_WIDTH, 12);
+	gfx_SetTextFGColor(COL_FG);
+	gfx_SetTextXY(6, GFX_LCD_HEIGHT - 10);
+	gfx_PrintString("Arrows:Move/Page  ENTER:Open  CLEAR:Exit");
+
+	if (!items || count == 0)
+	{
+		gfx_SetTextFGColor(COL_FG);
+		gfx_SetTextXY(6, 30);
+		gfx_PrintString("No chunks available.");
+		gfx_SwapDraw();
+		return;
+	}
+
+	const int list_x = 4;
+	const int list_y = 24;
+	const int list_w = GFX_LCD_WIDTH - 12;
+	const int list_h = GFX_LCD_HEIGHT - list_y - 16;
+	const int row_h = 18;
+	const int visible_rows = list_h / row_h;
+	int top = sel - (visible_rows / 2);
+	if (top < 0)
+		top = 0;
+	if (top > (int)count - visible_rows)
+		top = (int)count - visible_rows;
+	if (top < 0)
+		top = 0;
+
+	int y = list_y;
+	for (int r = 0; r < visible_rows; ++r)
+	{
+		int i = top + r;
+		if (i >= count)
+			break;
+		const ChunkMenuItem* mi = &items[i];
+		const NtxNoteEntry* note = &idx->entries[mi->note_index];
+
+		const bool is_sel = (i == sel);
+		gfx_SetColor(is_sel ? UI_COL_SEL : UI_COL_PANEL);
+		gfx_FillRectangle(list_x, y, list_w, row_h - 2);
+		gfx_SetColor(is_sel ? UI_COL_ACCENT : UI_COL_BORDER);
+		gfx_Rectangle(list_x, y, list_w, row_h - 2);
+
+		char rhs[20];
+		snprintf(rhs, sizeof(rhs), "%u/%u", (unsigned)(mi->chunk_index + 1), (unsigned)note->total_chunks);
+		const int rhs_w = (int)gfx_GetStringWidth(rhs);
+
+		gfx_SetTextFGColor(COL_FG);
+		gfx_SetTextXY(list_x + 4, y + 5);
+		print_limited(note->title ? note->title : "(untitled)", 28);
+		gfx_SetTextXY(list_x + list_w - rhs_w - 6, y + 5);
+		gfx_PrintString(rhs);
+		y += row_h;
+	}
+
+	if ((int)count > visible_rows)
+	{
+		const int track_x = GFX_LCD_WIDTH - 6;
+		const int track_y = list_y;
+		const int track_h = list_h;
+		int thumb_h = (track_h * visible_rows) / (int)count;
+		if (thumb_h < 10)
+			thumb_h = 10;
+		const int travel = track_h - thumb_h;
+		const int denom = (int)count - visible_rows;
+		const int thumb_y = track_y + ((denom > 0) ? ((travel * top) / denom) : 0);
+
+		gfx_SetColor(UI_COL_BORDER);
+		gfx_FillRectangle(track_x, track_y, 2, track_h);
+		gfx_SetColor(UI_COL_ACCENT);
+		gfx_FillRectangle(track_x, thumb_y, 2, thumb_h);
+	}
+
+	gfx_SwapDraw();
+}
+
+static void wait_for_nav_key_release(void)
+{
+	while (true)
+	{
+		kb_Scan();
+		const bool held_clear = (kb_Data[6] & kb_Clear) != 0;
+		const bool held_enter = (kb_Data[6] & kb_Enter) != 0;
+		const bool held_2nd = (kb_Data[1] & kb_2nd) != 0;
+		if (!held_clear && !held_enter && !held_2nd &&
+            (kb_Data[7] & (kb_Up | kb_Down | kb_Left | kb_Right)) == 0)
+            break;
+        delay(20);
+	}
+}
+
+static void view_chunk_tex(const NtxNoteEntry* note, uint16_t chunk_index, TeX_Renderer* renderer,
+                           const TeX_Config* cfg)
+{
+	char err[64] = { 0 };
+	char* text = NULL;
+	uint16_t text_len = 0;
+	uint8_t split_kind = 0;
+	if (!ntx_load_chunk_text(note, chunk_index, &text, &text_len, &split_kind, err, sizeof(err)))
+	{
+		gfx_FillScreen(COL_BG);
+		gfx_SetTextFGColor(COL_FG);
+		gfx_SetTextXY(4, 10);
+		gfx_PrintString("Chunk load failed");
+		gfx_SetTextXY(4, 24);
+		gfx_PrintString(err);
+		gfx_SetTextXY(4, 40);
+		gfx_PrintString("Press CLEAR");
+		gfx_SwapDraw();
+		while (true)
+		{
+			kb_Scan();
+			if (kb_Data[6] & kb_Clear)
+				break;
+		}
+		return;
+	}
+	if (!renderer)
+	{
+		free(text);
+		gfx_FillScreen(COL_BG);
+		gfx_SetTextFGColor(COL_FG);
+		gfx_SetTextXY(4, 10);
+		gfx_PrintString("Renderer unavailable");
+		gfx_SetTextXY(4, 24);
+		gfx_PrintString("Press CLEAR");
+		gfx_SwapDraw();
+		while (true)
+		{
+			kb_Scan();
+			if (kb_Data[6] & kb_Clear)
+				break;
+		}
+		return;
+	}
+
+	const int margin = 4;
+	const int header_h = 12;
+	const int footer_h = 10;
+	const int content_width = GFX_LCD_WIDTH - (margin * 2);
+	const int viewport_h = GFX_LCD_HEIGHT - header_h - footer_h;
+
+	TeX_Layout* layout = tex_format(text, content_width, cfg);
+
+	int scroll_y = 0;
+	int total_h = layout ? tex_get_total_height(layout) : 0;
+	int max_scroll = (total_h > viewport_h) ? (total_h - viewport_h) : 0;
+
+    unsigned last_action = 0u;
+    unsigned held_ticks = 0u;
+    int last_drawn = -1;
+    wait_for_nav_key_release();
+
+    while (true)
+    {
+        kb_Scan();
+        if ((kb_Data[6] & kb_Clear) != 0)
+            break;
+
+        /* Poll the physical keys, not just new keypresses. */
+        const bool second = (kb_Data[1] & kb_2nd) != 0;
+        unsigned action = 0u;
+        if ((kb_Data[7] & kb_Up) != 0)
+            action = second ? 5u : 1u;
+        else if ((kb_Data[7] & kb_Down) != 0)
+            action = second ? 6u : 2u;
+        else if ((kb_Data[7] & kb_Left) != 0)
+            action = 3u;
+        else if ((kb_Data[7] & kb_Right) != 0)
+            action = 4u;
+
+        bool move = false;
+        if (action != last_action)
+        {
+            held_ticks = 0u;
+            move = action != 0u;
+        }
+        else if (action != 0u && action < 5u)
+        {
+            /* Repeat after a short delay, then accelerate. */
+            held_ticks = held_ticks >= 1000u ? 40u : held_ticks + 1u;
+            if (held_ticks >= 10u)
+                move = (held_ticks % (held_ticks >= 30u ? 2u : 4u)) == 0u;
+        }
+        last_action = action;
+        if (move)
+        {
+            const int step = held_ticks >= 30u ? 72 : 40;
+            const int page = viewport_h - 24;
+            switch (action)
+            {
+                case 1u: scroll_y -= step; break;
+                case 2u: scroll_y += step; break;
+                case 3u: scroll_y -= page; break;
+                case 4u: scroll_y += page; break;
+                case 5u: scroll_y = 0; break;
+                case 6u: scroll_y = max_scroll; break;
+                default: break;
+            }
+            if (scroll_y < 0)
+                scroll_y = 0;
+            if (scroll_y > max_scroll)
+                scroll_y = max_scroll;
+        }
+
+        /* Only redraw when the visible content changes. */
+        if (last_drawn == scroll_y)
+        {
+            delay(20);
+            continue;
+        }
+        last_drawn = scroll_y;
+
+		gfx_FillScreen(COL_BG);
+		gfx_SetTextFGColor(COL_FG);
+		gfx_SetTextXY(2, 1);
+		gfx_PrintString(note->title ? note->title : "(untitled)");
+
+		char hdr[64];
+		snprintf(hdr, sizeof(hdr), "chunk %u/%u k=%u", (unsigned)(chunk_index + 1), (unsigned)note->total_chunks,
+		         (unsigned)split_kind);
+		gfx_SetTextXY(180, 1);
+		gfx_PrintString(hdr);
+
+		if (layout)
+		{
+			gfx_SetClipRegion(0, header_h, GFX_LCD_WIDTH, GFX_LCD_HEIGHT - footer_h);
+			tex_draw(renderer, layout, margin, header_h, scroll_y);
+			gfx_SetClipRegion(0, 0, GFX_LCD_WIDTH, GFX_LCD_HEIGHT);
+		}
+		else
+		{
+			gfx_SetTextXY(4, 20);
+			gfx_PrintString("render init failed");
+		}
+
+		gfx_SetTextXY(2, GFX_LCD_HEIGHT - 9);
+		gfx_PrintString("Arrows:Move  2ND+UD:Ends  CLEAR:Back");
+		gfx_SwapDraw();
+        delay(20);
+	}
+
+	if (layout)
+		tex_free(layout);
+	free(text);
+}
+
+int main(void)
+{
+	gfx_Begin();
+	gfx_SetDrawBuffer();
+	setup_menu_palette();
+	gfx_SetTextFGColor(COL_FG);
+	gfx_SetTextBGColor(COL_BG);
+	gfx_SetTransparentColor(COL_BG);
+
+	TeX_Font font_main = { 0 };
+	TeX_Font font_script = { 0 };
+	if (!require_fontpacks(&font_main, &font_script))
+	{
+		gfx_End();
+		return 1;
+	}
+	const TeX_Config cfg = {
+		.palette = { COL_BG, COL_AA_LIGHT, COL_AA_DARK, COL_FG },
+		.font_main = font_main,
+		.font_script = font_script,
+	};
+	TeX_Renderer* renderer = tex_renderer_create_sized(RENDERER_SLAB_SIZE);
+	if (!renderer)
+	{
+		gfx_FillScreen(COL_BG);
+		gfx_SetTextFGColor(COL_FG);
+		gfx_SetTextXY(4, 10);
+		gfx_PrintString("TeX renderer OOM");
+		gfx_SetTextXY(4, 24);
+		gfx_PrintString("Need more free RAM");
+		gfx_SetTextXY(4, 40);
+		gfx_PrintString("Press CLEAR");
+		gfx_SwapDraw();
+		while (!(kb_Data[6] & kb_Clear))
+			kb_Scan();
+		gfx_End();
+		return 1;
+	}
+
+	NtxIndex idx;
+	char err[64] = { 0 };
+	if (!ntx_load_index(&idx, err, sizeof(err)))
+	{
+		gfx_FillScreen(COL_BG);
+		gfx_SetTextXY(4, 10);
+		gfx_PrintString("NTXIDX load failed");
+		gfx_SetTextXY(4, 24);
+		gfx_PrintString(err);
+		gfx_SetTextXY(4, 40);
+		gfx_PrintString("Press CLEAR");
+		gfx_SwapDraw();
+		while (!(kb_Data[6] & kb_Clear))
+			kb_Scan();
+		gfx_End();
+		return 1;
+	}
+
+	ChunkMenuItem* items = NULL;
+	uint16_t item_count = 0;
+	if (!build_chunk_menu(&idx, &items, &item_count))
+	{
+		ntx_free_index(&idx);
+		gfx_End();
+		return 1;
+	}
+
+    int sel = 0;
+    int last_drawn = -1;
+    unsigned last_action = 0u;
+    unsigned held_ticks = 0u;
+    const int maximum = item_count > 0u ? (int)item_count - 1 : 0;
+    bool prev_enter = false;
+    wait_for_nav_key_release();
+
+    while (true)
+    {
+        if (last_drawn != sel)
+        {
+            draw_chunk_menu(&idx, items, item_count, sel);
+            last_drawn = sel;
+        }
+        kb_Scan();
+        if ((kb_Data[6] & kb_Clear) != 0)
+            break;
+        const bool now_enter = (kb_Data[6] & kb_Enter) != 0;
+        const bool second = (kb_Data[1] & kb_2nd) != 0;
+        unsigned action = 0u;
+        if ((kb_Data[7] & kb_Up) != 0)
+            action = second ? 5u : 1u;
+        else if ((kb_Data[7] & kb_Down) != 0)
+            action = second ? 6u : 2u;
+        else if ((kb_Data[7] & kb_Left) != 0)
+            action = 3u;
+        else if ((kb_Data[7] & kb_Right) != 0)
+            action = 4u;
+
+        bool move = false;
+        if (action != last_action)
+        {
+            held_ticks = 0u;
+            move = action != 0u;
+        }
+        else if (action != 0u && action < 5u)
+        {
+            held_ticks = held_ticks >= 1000u ? 40u : held_ticks + 1u;
+            if (held_ticks >= 10u)
+                move = (held_ticks % (held_ticks >= 30u ? 2u : 4u)) == 0u;
+        }
+        last_action = action;
+        if (move)
+        {
+            const int step = held_ticks >= 30u ? 3 : 1;
+            switch (action)
+            {
+                case 1u: sel -= step; break;
+                case 2u: sel += step; break;
+                case 3u: sel -= 10; break;
+                case 4u: sel += 10; break;
+                case 5u: sel = 0; break;
+                case 6u: sel = maximum; break;
+                default: break;
+            }
+            if (sel < 0)
+                sel = 0;
+            if (sel > maximum)
+                sel = maximum;
+        }
+        if (now_enter && !prev_enter && item_count > 0u)
+        {
+            const ChunkMenuItem* mi = &items[sel];
+            const NtxNoteEntry* note = &idx.entries[mi->note_index];
+            view_chunk_tex(note, mi->chunk_index, renderer, &cfg);
+            wait_for_nav_key_release();
+            last_action = 0u;
+            held_ticks = 0u;
+            last_drawn = -1;
+        }
+        prev_enter = now_enter;
+        delay(20);
+    }
+
+	free(items);
+	ntx_free_index(&idx);
+	tex_renderer_destroy(renderer);
+	gfx_End();
+	return 0;
+}
