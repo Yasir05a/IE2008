@@ -1,0 +1,48 @@
+name: Build SMART V4
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3
+
+      - name: Download CE Toolchain
+        run: |
+          curl --fail --location --retry 3 -o CEdev-Linux.tar.gz https://github.com/CE-Programming/toolchain/releases/download/v14.2/CEdev-Linux.tar.gz
+          tar -xzf CEdev-Linux.tar.gz
+          echo "${{ github.workspace }}/CEdev/bin" >> "$GITHUB_PATH"
+
+      - name: Build SMART V4 separately from NOTES
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -q 'IE2008 SMART V4' viewer/src/main.c
+          sed -i 's/NAME "NOTES"/NAME "SMARTV4"/' viewer/CMakeLists.txt
+          grep -q 'NAME "SMARTV4"' viewer/CMakeLists.txt
+          cmake -S viewer -B build/smart-v4 -G Ninja -DCEDEV_ROOT="${{ github.workspace }}/CEdev"
+          cmake --build build/smart-v4
+          mkdir -p artifact
+          mapfile -t programs < <(find build/smart-v4 -type f -name '*.8xp')
+          test "${#programs[@]}" -eq 1
+          cp "${programs[0]}" artifact/SMARTV4.8xp
+
+      - name: Upload program only
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMARTV4-program
+          path: artifact/SMARTV4.8xp
+          if-no-files-found: error
