@@ -39,16 +39,16 @@ static void setup_menu_palette(void)
 	gfx_palette[UI_COL_BORDER] = gfx_RGBTo1555(130, 150, 170);
 }
 
-static void print_limited(const char* text, int max_chars)
+static void print_limited(const char* txt, int max_chars)
 {
-	if (!text || max_chars <= 0)
+	if (!txt || max_chars <= 0)
 		return;
 	char buf[80];
-	int n = 0;
-	while (text[n] && n < max_chars && n < (int)(sizeof(buf) - 1))
+	int pos = 0;
+	while (txt[pos] && pos < max_chars && pos < (int)(sizeof(buf) - 1))
 	{
-		buf[n] = text[n];
-		n++;
+		buf[pos] = txt[pos];
+		pos++;
 	}
-	buf[n] = '\0';
-	if (n >= 3)
+	buf[pos] = '\0';
+	if (pos >= 3)
