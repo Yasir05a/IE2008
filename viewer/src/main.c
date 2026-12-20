@@ -51,4 +51,4 @@ static void print_limited(const char* text, int max_chars)
 		n++;
 	}
 	buf[n] = '\0';
-	if (buf[n] && n >= 3)
+	if (n >= 3)
